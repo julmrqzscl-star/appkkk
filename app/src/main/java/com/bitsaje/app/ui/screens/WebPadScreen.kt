@@ -22,15 +22,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.FloatingActionButton
@@ -56,8 +61,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bitsaje.app.model.PhoneFormatMode
+import com.bitsaje.app.model.RemoteCampaign
 import com.bitsaje.app.model.TeamContact
-import com.bitsaje.app.ui.components.GreyhoundRunnerAnimation
 import com.bitsaje.app.ui.theme.AlabasterBright
 import com.bitsaje.app.ui.theme.AlabasterPrimary
 import com.bitsaje.app.ui.theme.AshMuted
@@ -74,13 +79,23 @@ import com.bitsaje.app.webpad.WebPadServerState
 @Composable
 fun WebPadScreen(
     contacts: List<TeamContact>,
+    remoteCampaigns: List<RemoteCampaign>,
     phoneFormatMode: PhoneFormatMode,
     serverState: WebPadServerState,
+    pairingCode: String,
+    remoteRelayUrl: String,
+    isCloudRelayActive: Boolean,
     importBannerMessage: String?,
     onDismissBanner: () -> Unit,
     onToggleWebPadServer: () -> Unit,
+    onSaveRemoteRelayConfig: (code: String, url: String, enablePolling: Boolean) -> Unit,
+    onToggleCloudRelay: () -> Unit,
     onImportBulkContacts: (rawText: String, replaceAll: Boolean) -> Unit,
-    onSaveContact: (existingId: String?, name: String, role: String, phone10: String) -> Unit,
+    onImportQrSyncLink: (rawQrOrUrl: String) -> Boolean,
+    onLoadCampaign: (RemoteCampaign) -> Unit,
+    onActivateRemoteCampaign: (RemoteCampaign) -> Unit,
+    onDeleteRemoteCampaign: (String) -> Unit,
+    onSaveContact: (existingId: String?, name: String, phone10: String) -> Unit,
     onDeleteContact: (String) -> Unit,
     onClearAllContacts: () -> Unit
 ) {
@@ -88,8 +103,12 @@ fun WebPadScreen(
     var editingContact by remember { mutableStateOf<TeamContact?>(null) }
     var showFormDialog by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
+    var showQrDialog by remember { mutableStateOf(false) }
     var showClearContactsDialog by remember { mutableStateOf(false) }
     var contactToDelete by remember { mutableStateOf<TeamContact?>(null) }
+
+    var codeDraft by remember(pairingCode) { mutableStateOf(pairingCode) }
+    var urlDraft by remember(remoteRelayUrl) { mutableStateOf(remoteRelayUrl) }
 
     val fileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -138,14 +157,7 @@ fun WebPadScreen(
                 }
             }
 
-            // Galgo Cyborg integrado en Web Pad (corre al recibir o sincronizar lista)
-            item {
-                GreyhoundRunnerAnimation(
-                    isRunning = !importBannerMessage.isNullOrBlank() || serverState.isRunning
-                )
-            }
-
-            // Apartado: Host Local Wi-Fi
+            // Apartado: Host Local Wi-Fi (:8765)
             item {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
@@ -196,7 +208,7 @@ fun WebPadScreen(
                         }
                     } else {
                         Text(
-                            text = "Enciende el host para recibir listas desde el navegador.",
+                            text = "Enciende el host para recibir listas y activaciones desde tu Wi-Fi.",
                             fontSize = 12.sp,
                             color = AshMuted
                         )
@@ -204,13 +216,94 @@ fun WebPadScreen(
                 }
             }
 
-            // Apartado: Cargar lista CSV / Pegar
+            // Apartado: Vínculo Remoto Cloud (activación de campañas desde otra red)
+            item {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = SilverHairline)
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudSync,
+                                contentDescription = null,
+                                tint = if (isCloudRelayActive) AlabasterBright else PlatinumSilver,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Activación Remota Web Pad",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp,
+                                color = AlabasterBright
+                            )
+                        }
+                        TextButton(onClick = onToggleCloudRelay) {
+                            Text(
+                                text = if (isCloudRelayActive) "En línea" else "Conectar",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AlabasterBright
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = urlDraft,
+                        onValueChange = { urlDraft = it },
+                        label = { Text("URL Web Pad (https://...)") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AlabasterBright,
+                            unfocusedBorderColor = SilverHairline,
+                            focusedTextColor = IvoryText,
+                            unfocusedTextColor = IvoryText
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = codeDraft,
+                            onValueChange = { codeDraft = it.uppercase() },
+                            label = { Text("Código") },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = AlabasterBright,
+                                unfocusedBorderColor = SilverHairline,
+                                focusedTextColor = IvoryText,
+                                unfocusedTextColor = IvoryText
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = { onSaveRemoteRelayConfig(codeDraft, urlDraft, true) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AlabasterPrimary,
+                                contentColor = ObsidianVoid
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Vincular", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            // Apartado: Cargar lista CSV / Pegar / QR
             item {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     HorizontalDivider(color = SilverHairline)
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = "Subir lista",
+                        text = "Subir lista o Código QR",
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 15.sp,
                         color = AlabasterBright
@@ -218,7 +311,7 @@ fun WebPadScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
                             onClick = {
@@ -237,7 +330,7 @@ fun WebPadScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Archivo CSV/TXT", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("CSV/TXT", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
                             onClick = { showPasteDialog = true },
@@ -252,7 +345,82 @@ fun WebPadScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Pegar lista", fontSize = 12.sp, color = AlabasterBright)
+                            Text("Pegar", fontSize = 12.sp, color = AlabasterBright)
+                        }
+                        OutlinedButton(
+                            onClick = { showQrDialog = true },
+                            border = BorderStroke(1.dp, SilverStrongHairline),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCode2,
+                                contentDescription = null,
+                                tint = AlabasterBright,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("QR", fontSize = 12.sp, color = AlabasterBright)
+                        }
+                    }
+                }
+            }
+
+            // Apartado: Campañas subidas desde Web Pad
+            if (remoteCampaigns.isNotEmpty()) {
+                item {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        HorizontalDivider(color = SilverHairline)
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = "Campañas subidas (${remoteCampaigns.size})",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AlabasterBright
+                        )
+                    }
+                }
+
+                items(remoteCampaigns, key = { it.id }) { camp ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        HorizontalDivider(color = SilverHairline.copy(alpha = 0.5f))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${camp.title} · ${camp.status.name}",
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    color = IvoryText
+                                )
+                                Text(
+                                    text = camp.message,
+                                    fontSize = 11.sp,
+                                    color = AshMuted,
+                                    maxLines = 2
+                                )
+                            }
+                            TextButton(onClick = { onLoadCampaign(camp) }) {
+                                Text("Abrir", fontSize = 12.sp, color = PlatinumSilver)
+                            }
+                            IconButton(onClick = { onActivateRemoteCampaign(camp) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Activar campaña",
+                                    tint = AlabasterBright
+                                )
+                            }
+                            IconButton(onClick = { onDeleteRemoteCampaign(camp.id) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = "Eliminar campaña",
+                                    tint = CrimsonError
+                                )
+                            }
                         }
                     }
                 }
@@ -306,7 +474,7 @@ fun WebPadScreen(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Sube un archivo CSV/TXT o toca + para agregar.",
+                            text = "Sube un archivo CSV/TXT, escanea un QR o toca + para agregar.",
                             fontSize = 12.sp,
                             color = AshMuted
                         )
@@ -330,7 +498,7 @@ fun WebPadScreen(
                                     color = IvoryText
                                 )
                                 Text(
-                                    text = "${contact.role} · ${contact.formattedDisplay(phoneFormatMode)}",
+                                    text = contact.formattedDisplay(phoneFormatMode),
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 12.sp,
                                     color = AshMuted
@@ -378,6 +546,16 @@ fun WebPadScreen(
         }
     }
 
+    if (showQrDialog) {
+        QrLinkImportDialog(
+            onDismiss = { showQrDialog = false },
+            onConfirm = { rawLink ->
+                val ok = onImportQrSyncLink(rawLink)
+                if (ok) showQrDialog = false
+            }
+        )
+    }
+
     if (showPasteDialog) {
         BulkPasteDialog(
             onDismiss = { showPasteDialog = false },
@@ -392,8 +570,8 @@ fun WebPadScreen(
         ContactFormDialog(
             initial = editingContact,
             onDismiss = { showFormDialog = false },
-            onConfirm = { name, role, phone10 ->
-                onSaveContact(editingContact?.id, name, role, phone10)
+            onConfirm = { name, phone10 ->
+                onSaveContact(editingContact?.id, name, phone10)
                 showFormDialog = false
             }
         )
@@ -459,6 +637,64 @@ fun WebPadScreen(
 }
 
 @Composable
+private fun QrLinkImportDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (rawLink: String) -> Unit
+) {
+    var qrInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianSurface,
+        titleContentColor = AlabasterBright,
+        textContentColor = IvoryText,
+        title = { Text("Importar Código QR o Enlace", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Escanea el QR con tu cámara (se abrirá directo en Bitsaje) o pega aquí el enlace (?sync=...) / token generado en Web Pad.",
+                    fontSize = 12.sp,
+                    color = AshMuted
+                )
+                OutlinedTextField(
+                    value = qrInput,
+                    onValueChange = { qrInput = it },
+                    minLines = 3,
+                    maxLines = 6,
+                    placeholder = {
+                        Text("bitsaje://sync?sync=... o https://...", color = AshMuted)
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AlabasterBright,
+                        unfocusedBorderColor = SilverHairline,
+                        focusedTextColor = IvoryText,
+                        unfocusedTextColor = IvoryText
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(qrInput) },
+                enabled = qrInput.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AlabasterPrimary,
+                    contentColor = ObsidianVoid
+                )
+            ) {
+                Text("Sincronizar QR", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar", color = AshMuted)
+            }
+        }
+    )
+}
+
+@Composable
 private fun BulkPasteDialog(
     onDismiss: () -> Unit,
     onConfirm: (rawText: String, replaceAll: Boolean) -> Unit
@@ -475,7 +711,7 @@ private fun BulkPasteDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Pega líneas tipo: Nombre, Segmento, 5613807315 o el JSON exportado desde Bitsaje Web Pad.",
+                    text = "Pega líneas tipo: Nombre, 5613807315 o el JSON exportado desde Bitsaje Web Pad.",
                     fontSize = 12.sp,
                     color = AshMuted
                 )
@@ -485,7 +721,7 @@ private fun BulkPasteDialog(
                     minLines = 5,
                     maxLines = 8,
                     placeholder = {
-                        Text("Carlos Méndez, Ventas, 5512345678\n5613807315", color = AshMuted)
+                        Text("Carlos Méndez, 5512345678\n5613807315", color = AshMuted)
                     },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = AlabasterBright,
@@ -532,10 +768,9 @@ private fun BulkPasteDialog(
 private fun ContactFormDialog(
     initial: TeamContact?,
     onDismiss: () -> Unit,
-    onConfirm: (name: String, role: String, phone10: String) -> Unit
+    onConfirm: (name: String, phone10: String) -> Unit
 ) {
     var name by remember(initial) { mutableStateOf(initial?.name.orEmpty()) }
-    var role by remember(initial) { mutableStateOf(initial?.role.orEmpty()) }
     var phone by remember(initial) { mutableStateOf(initial?.phone10.orEmpty()) }
 
     val cleanPhone = phone.filter { it.isDigit() }.takeLast(10)
@@ -558,20 +793,6 @@ private fun ContactFormDialog(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("Nombre completo") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AlabasterBright,
-                        unfocusedBorderColor = SilverHairline,
-                        focusedTextColor = IvoryText,
-                        unfocusedTextColor = IvoryText
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = role,
-                    onValueChange = { role = it },
-                    label = { Text("Segmento / Etiqueta") },
-                    placeholder = { Text("Ej. VIP / Sucursal Norte") },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = AlabasterBright,
@@ -605,7 +826,7 @@ private fun ContactFormDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(name, role, cleanPhone) },
+                onClick = { onConfirm(name, cleanPhone) },
                 enabled = isValid,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AlabasterPrimary,

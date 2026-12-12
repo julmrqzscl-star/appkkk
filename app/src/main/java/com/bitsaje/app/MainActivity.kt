@@ -56,6 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bitsaje.app.ui.components.GreyhoundCornerBadge
 import com.bitsaje.app.ui.components.ObsidianMarbleBackdrop
 import com.bitsaje.app.ui.screens.CampaignScreen
 import com.bitsaje.app.ui.screens.HistoryScreen
@@ -71,29 +72,49 @@ import com.bitsaje.app.ui.theme.ObsidianVoid
 import com.bitsaje.app.ui.theme.SilverHairline
 import com.bitsaje.app.viewmodel.AppTab
 import com.bitsaje.app.viewmodel.BitsajeViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+    private val pendingDeepLinkUri = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        intent?.data?.toString()?.let { pendingDeepLinkUri.value = it }
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(0xFF030304.toInt()),
             navigationBarStyle = SystemBarStyle.dark(0xFF030304.toInt())
         )
         setContent {
+            val deepLink by pendingDeepLinkUri.collectAsState()
             BitsajeTheme {
-                BitsajeApp()
+                BitsajeApp(
+                    incomingDeepLink = deepLink,
+                    onConsumeDeepLink = { pendingDeepLinkUri.value = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.data?.toString()?.let { pendingDeepLinkUri.value = it }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BitsajeApp(viewModel: BitsajeViewModel = viewModel()) {
+fun BitsajeApp(
+    incomingDeepLink: String? = null,
+    onConsumeDeepLink: () -> Unit = {},
+    viewModel: BitsajeViewModel = viewModel()
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val contacts by viewModel.contacts.collectAsState()
+    val remoteCampaigns by viewModel.remoteCampaigns.collectAsState()
     val history by viewModel.history.collectAsState()
     val selectedIds by viewModel.selectedContactIds.collectAsState()
     val campaignTitle by viewModel.campaignTitle.collectAsState()
@@ -103,6 +124,12 @@ fun BitsajeApp(viewModel: BitsajeViewModel = viewModel()) {
     val simStrategy by viewModel.simStrategy.collectAsState()
     val phoneFormatMode by viewModel.phoneFormatMode.collectAsState()
     val intervalMs by viewModel.intervalMs.collectAsState()
+    val autoCleanEvery200 by viewModel.autoCleanEvery200.collectAsState()
+    val sentSinceLastClean by viewModel.sentSinceLastClean.collectAsState()
+    val totalAutoCleans by viewModel.totalAutoCleans.collectAsState()
+    val pairingCode by viewModel.pairingCode.collectAsState()
+    val remoteRelayUrl by viewModel.remoteRelayUrl.collectAsState()
+    val isCloudRelayActive by viewModel.isCloudRelayActive.collectAsState()
     val dispatchProgress by viewModel.dispatchProgress.collectAsState()
     val hasSmsPermission by viewModel.hasSmsPermission.collectAsState()
     val hasPhoneStatePermission by viewModel.hasPhoneStatePermission.collectAsState()
@@ -112,6 +139,13 @@ fun BitsajeApp(viewModel: BitsajeViewModel = viewModel()) {
 
     var showRationaleDialog by remember { mutableStateOf(false) }
     var showOpenSettingsDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(incomingDeepLink) {
+        if (!incomingDeepLink.isNullOrBlank()) {
+            viewModel.importQrOrSyncLink(incomingDeepLink)
+            onConsumeDeepLink()
+        }
+    }
 
     fun openAppDetailsSettings() {
         val intent = Intent(
@@ -196,6 +230,12 @@ fun BitsajeApp(viewModel: BitsajeViewModel = viewModel()) {
                                 )
                             }
                         },
+                        actions = {
+                            GreyhoundCornerBadge(
+                                isRunning = dispatchProgress.isSending || webPadServerState.isRunning || isCloudRelayActive,
+                                modifier = Modifier.padding(end = 10.dp)
+                            )
+                        },
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = ObsidianVoid.copy(alpha = 0.94f)
                         )
@@ -266,6 +306,9 @@ fun BitsajeApp(viewModel: BitsajeViewModel = viewModel()) {
                         simStrategy = simStrategy,
                         phoneFormatMode = phoneFormatMode,
                         intervalMs = intervalMs,
+                        autoCleanEvery200 = autoCleanEvery200,
+                        sentSinceLastClean = sentSinceLastClean,
+                        totalAutoCleans = totalAutoCleans,
                         dispatchProgress = dispatchProgress,
                         hasSmsPermission = hasSmsPermission,
                         hasPhoneStatePermission = hasPhoneStatePermission,
@@ -276,6 +319,8 @@ fun BitsajeApp(viewModel: BitsajeViewModel = viewModel()) {
                         onSimStrategyChange = viewModel::setSimStrategy,
                         onPhoneFormatModeChange = viewModel::setPhoneFormatMode,
                         onIntervalChange = viewModel::setIntervalMs,
+                        onAutoCleanChange = viewModel::setAutoCleanEvery200,
+                        onManualPurgeNow = viewModel::purgeMessagesNow,
                         onToggleContact = viewModel::toggleContactSelection,
                         onToggleSelectAll = viewModel::toggleSelectAll,
                         onRequestSmsPermission = { showRationaleDialog = true },
@@ -299,12 +344,22 @@ fun BitsajeApp(viewModel: BitsajeViewModel = viewModel()) {
 
                     AppTab.WEBPAD -> WebPadScreen(
                         contacts = contacts,
+                        remoteCampaigns = remoteCampaigns,
                         phoneFormatMode = phoneFormatMode,
                         serverState = webPadServerState,
+                        pairingCode = pairingCode,
+                        remoteRelayUrl = remoteRelayUrl,
+                        isCloudRelayActive = isCloudRelayActive,
                         importBannerMessage = importBannerMessage,
                         onDismissBanner = viewModel::dismissImportBanner,
                         onToggleWebPadServer = viewModel::toggleWebPadServer,
+                        onSaveRemoteRelayConfig = viewModel::saveRemoteRelayConfig,
+                        onToggleCloudRelay = viewModel::toggleCloudRelayPolling,
                         onImportBulkContacts = viewModel::importBulkContacts,
+                        onImportQrSyncLink = viewModel::importQrOrSyncLink,
+                        onLoadCampaign = viewModel::loadCampaignIntoComposer,
+                        onActivateRemoteCampaign = viewModel::activateRemoteCampaign,
+                        onDeleteRemoteCampaign = viewModel::deleteRemoteCampaign,
                         onSaveContact = viewModel::saveContact,
                         onDeleteContact = viewModel::deleteContact,
                         onClearAllContacts = viewModel::clearAllContacts

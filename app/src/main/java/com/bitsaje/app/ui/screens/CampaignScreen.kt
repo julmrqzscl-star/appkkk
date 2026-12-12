@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SimCard
@@ -42,6 +43,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,7 +65,6 @@ import com.bitsaje.app.model.PhoneFormatMode
 import com.bitsaje.app.model.SimDispatchStrategy
 import com.bitsaje.app.model.SimSlotOption
 import com.bitsaje.app.model.TeamContact
-import com.bitsaje.app.ui.components.GreyhoundRunnerAnimation
 import com.bitsaje.app.ui.theme.AlabasterBright
 import com.bitsaje.app.ui.theme.AlabasterPrimary
 import com.bitsaje.app.ui.theme.AshMuted
@@ -70,7 +72,6 @@ import com.bitsaje.app.ui.theme.CrimsonError
 import com.bitsaje.app.ui.theme.CrimsonSoft
 import com.bitsaje.app.ui.theme.IvoryText
 import com.bitsaje.app.ui.theme.ObsidianElevated
-import com.bitsaje.app.ui.theme.ObsidianMarble
 import com.bitsaje.app.ui.theme.ObsidianSurface
 import com.bitsaje.app.ui.theme.ObsidianVoid
 import com.bitsaje.app.ui.theme.PlatinumSilver
@@ -88,6 +89,9 @@ fun CampaignScreen(
     simStrategy: SimDispatchStrategy,
     phoneFormatMode: PhoneFormatMode,
     intervalMs: Long,
+    autoCleanEvery200: Boolean,
+    sentSinceLastClean: Int,
+    totalAutoCleans: Int,
     dispatchProgress: CampaignDispatchProgress,
     hasSmsPermission: Boolean,
     hasPhoneStatePermission: Boolean,
@@ -98,6 +102,8 @@ fun CampaignScreen(
     onSimStrategyChange: (SimDispatchStrategy) -> Unit,
     onPhoneFormatModeChange: (PhoneFormatMode) -> Unit,
     onIntervalChange: (Long) -> Unit,
+    onAutoCleanChange: (Boolean) -> Unit,
+    onManualPurgeNow: () -> Unit,
     onToggleContact: (String) -> Unit,
     onToggleSelectAll: (Boolean) -> Unit,
     onRequestSmsPermission: () -> Unit,
@@ -188,31 +194,26 @@ fun CampaignScreen(
                 }
             }
 
-            // Galgo Cyborg PNG transparente integrado directamente sobre el fondo oscuro
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+            if (dispatchProgress.isSending) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
                     ) {
-                        Text(
-                            text = if (dispatchProgress.isSending) {
-                                "ENVIANDO · ${dispatchProgress.completed}/${dispatchProgress.total}"
-                            } else {
-                                "GREYHOUND BOOST"
-                            },
-                            fontWeight = FontWeight.ExtraBold,
-                            fontStyle = FontStyle.Italic,
-                            fontSize = 11.sp,
-                            letterSpacing = 0.8.sp,
-                            color = if (dispatchProgress.isSending) AlabasterBright else AshMuted
-                        )
-                        if (dispatchProgress.isSending) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "ENVÍO SÍNCRONO · ${dispatchProgress.completed}/${dispatchProgress.total}",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontStyle = FontStyle.Italic,
+                                fontSize = 11.sp,
+                                letterSpacing = 0.8.sp,
+                                color = AlabasterBright
+                            )
                             TextButton(onClick = onStopCampaign) {
                                 Icon(
                                     imageVector = Icons.Rounded.StopCircle,
@@ -224,11 +225,7 @@ fun CampaignScreen(
                                 Text("Detener", color = CrimsonError, fontSize = 12.sp)
                             }
                         }
-                    }
 
-                    GreyhoundRunnerAnimation(isRunning = dispatchProgress.isSending)
-
-                    if (dispatchProgress.isSending) {
                         val fraction = if (dispatchProgress.total > 0) {
                             dispatchProgress.completed.toFloat() / dispatchProgress.total.toFloat()
                         } else {
@@ -248,6 +245,13 @@ fun CampaignScreen(
                             fontSize = 12.sp,
                             color = IvoryText
                         )
+                        if (dispatchProgress.statusNote.isNotBlank()) {
+                            Text(
+                                text = dispatchProgress.statusNote,
+                                fontSize = 11.sp,
+                                color = AshMuted
+                            )
+                        }
                     }
                 }
             }
@@ -351,7 +355,7 @@ fun CampaignScreen(
                 }
             }
 
-            // Apartado: Líneas Dual SIM y marcado
+            // Apartado: Líneas Dual SIM y Auto-limpieza cada 200 SMS
             item {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     HorizontalDivider(color = SilverHairline)
@@ -370,7 +374,7 @@ fun CampaignScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Líneas y marcado",
+                                text = "Líneas y rotación síncrona",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = AlabasterBright
@@ -419,7 +423,7 @@ fun CampaignScreen(
                             text = when {
                                 !hasPhoneStatePermission -> "Detectar tarjetas SIM"
                                 !hasDualSim -> "1 SIM disponible"
-                                isRotatingActive -> "Rotación Dual SIM (SIM 1 ↔ SIM 2)"
+                                isRotatingActive -> "Rotación Dual SIM activa (SIM 1 ↔ SIM 2)"
                                 else -> "Activar Rotación Dual SIM"
                             },
                             fontSize = 12.sp,
@@ -495,6 +499,50 @@ fun CampaignScreen(
                             )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-eliminar mensajes cada 200 SMS",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = IvoryText
+                            )
+                            Text(
+                                text = "Progreso ciclo: $sentSinceLastClean/200 · Limpiezas: $totalAutoCleans",
+                                fontSize = 11.sp,
+                                color = AshMuted
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = onManualPurgeNow) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CleaningServices,
+                                    contentDescription = null,
+                                    tint = PlatinumSilver,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Limpiar", fontSize = 12.sp, color = PlatinumSilver)
+                            }
+                            Switch(
+                                checked = autoCleanEvery200,
+                                onCheckedChange = onAutoCleanChange,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ObsidianVoid,
+                                    checkedTrackColor = AlabasterPrimary,
+                                    uncheckedThumbColor = AshMuted,
+                                    uncheckedTrackColor = ObsidianElevated
+                                )
+                            )
+                        }
+                    }
                 }
             }
 
@@ -529,7 +577,7 @@ fun CampaignScreen(
                             border = BorderStroke(1.dp, SilverStrongHairline),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Cargar lista en Web Pad", color = AlabasterBright)
+                            Text("Cargar lista o QR en Web Pad", color = AlabasterBright)
                         }
                     } else {
                         Spacer(modifier = Modifier.height(6.dp))
@@ -591,7 +639,7 @@ fun CampaignScreen(
                                     color = IvoryText
                                 )
                                 Text(
-                                    text = "${contact.role} · ${contact.formattedDisplay(phoneFormatMode)}",
+                                    text = contact.formattedDisplay(phoneFormatMode),
                                     fontSize = 12.sp,
                                     color = AshMuted
                                 )
@@ -636,7 +684,7 @@ fun CampaignScreen(
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
                     text = if (dispatchProgress.isSending) {
-                        "ENVIANDO CAMPAÑA (${dispatchProgress.completed}/${dispatchProgress.total})..."
+                        "ENVIANDO SÍNCRONAMENTE (${dispatchProgress.completed}/${dispatchProgress.total})..."
                     } else {
                         "INICIAR ENVÍO MASIVO (${selectedContacts.size})"
                     },
@@ -676,9 +724,16 @@ fun CampaignScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Se enviarán ${selectedContacts.size} SMS mediante $strategyText.",
+                        text = "Se enviarán ${selectedContacts.size} SMS de forma síncrona mediante $strategyText.",
                         fontSize = 14.sp
                     )
+                    if (autoCleanEvery200) {
+                        Text(
+                            text = "Auto-limpieza activada cada 200 mensajes.",
+                            fontSize = 12.sp,
+                            color = PlatinumSilver
+                        )
+                    }
                     Surface(
                         color = ObsidianVoid,
                         border = BorderStroke(1.dp, SilverHairline),

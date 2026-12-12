@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Telephony
 import android.telephony.SmsManager
 import android.telephony.SubscriptionManager
 import androidx.core.content.ContextCompat
@@ -21,12 +22,15 @@ import com.bitsaje.app.model.RecipientResult
 import com.bitsaje.app.model.SimDispatchStrategy
 import com.bitsaje.app.model.SimSlotOption
 import com.bitsaje.app.model.TeamContact
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -38,6 +42,7 @@ class SmsEngine(
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requestCodeCounter = AtomicInteger(2000)
     private val cancelRequested = AtomicBoolean(false)
+    private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<Pair<DeliveryStatus, String>>>()
     private var isReceiverRegistered = false
 
     companion object {
@@ -45,6 +50,8 @@ class SmsEngine(
         private const val EXTRA_BATCH_ID = "extra_batch_id"
         private const val EXTRA_CONTACT_ID = "extra_contact_id"
         private const val EXTRA_SIM_LABEL = "extra_sim_label"
+        private const val EXTRA_ACK_KEY = "extra_ack_key"
+        private const val SYNCHRONOUS_ACK_TIMEOUT_MS = 12_000L
     }
 
     private val sentBroadcastReceiver = object : BroadcastReceiver() {
@@ -53,6 +60,7 @@ class SmsEngine(
             val batchId = intent.getStringExtra(EXTRA_BATCH_ID) ?: return
             val contactId = intent.getStringExtra(EXTRA_CONTACT_ID) ?: return
             val simLabel = intent.getStringExtra(EXTRA_SIM_LABEL)
+            val ackKey = intent.getStringExtra(EXTRA_ACK_KEY)
 
             val errorCodeExtra = if (intent.hasExtra("errorCode")) {
                 intent.getIntExtra("errorCode", -1)
@@ -61,6 +69,8 @@ class SmsEngine(
             }
 
             val (status, detail) = mapSmsResult(resultCode, errorCodeExtra)
+            ackKey?.let { pendingAcks.remove(it)?.complete(status to detail) }
+
             val pendingResult = goAsync()
             engineScope.launch {
                 try {
@@ -92,6 +102,8 @@ class SmsEngine(
 
     fun unregisterReceiver() {
         if (!isReceiverRegistered) return
+        pendingAcks.values.forEach { it.cancel() }
+        pendingAcks.clear()
         runCatching {
             appContext.unregisterReceiver(sentBroadcastReceiver)
         }
@@ -159,6 +171,7 @@ class SmsEngine(
         simStrategy: SimDispatchStrategy,
         phoneFormatMode: PhoneFormatMode,
         intervalMillis: Long,
+        autoCleanEvery200: Boolean = true,
         onProgress: (CampaignDispatchProgress) -> Unit
     ) {
         if (recipients.isEmpty() || messageTemplate.isBlank()) return
@@ -179,12 +192,15 @@ class SmsEngine(
 
         val isRotating = simStrategy == SimDispatchStrategy.ROTATING_DUAL_SIM && usableSims.size >= 2
         val singleSim = usableSims.getOrElse(selectedSimIndex) { usableSims.first() }
+        val startCursor = if (isRotating) repository.getSimRotationCursor() % usableSims.size else 0
+
         val strategyLabel = if (isRotating) {
             "Rotación Dual SIM (${usableSims.joinToString(" ↔ ") { "SIM ${it.slotIndex + 1}" }})"
         } else {
             singleSim.label()
         }
 
+        val effectiveTitle = campaignTitle.ifBlank { "Campaña Masiva" }
         val batchId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val formatLabel = if (phoneFormatMode == PhoneFormatMode.NATIONAL_10) {
@@ -194,11 +210,10 @@ class SmsEngine(
         }
 
         val initialResults = recipients.mapIndexed { index, contact ->
-            val assignedSim = if (isRotating) usableSims[index % usableSims.size] else singleSim
+            val assignedSim = if (isRotating) usableSims[(startCursor + index) % usableSims.size] else singleSim
             RecipientResult(
                 contactId = contact.id,
                 contactName = contact.name,
-                contactRole = contact.role,
                 phoneNumber = contact.toDialString(phoneFormatMode),
                 simUsedLabel = assignedSim.label(),
                 status = DeliveryStatus.SENDING,
@@ -210,7 +225,7 @@ class SmsEngine(
         repository.insertHistoryBatch(
             CampaignHistoryBatch(
                 id = batchId,
-                campaignTitle = campaignTitle.ifBlank { "Campaña Masiva" },
+                campaignTitle = effectiveTitle,
                 message = messageTemplate,
                 createdAtMillis = now,
                 simStrategyLabel = strategyLabel,
@@ -232,6 +247,9 @@ class SmsEngine(
             return
         }
 
+        var simCursor = startCursor
+        var sentSuccessCount = 0
+
         for ((index, contact) in recipients.withIndex()) {
             if (cancelRequested.get()) {
                 for (remainingIndex in index until recipients.size) {
@@ -246,7 +264,7 @@ class SmsEngine(
                 break
             }
 
-            val assignedSim = if (isRotating) usableSims[index % usableSims.size] else singleSim
+            var assignedSim = if (isRotating) usableSims[simCursor % usableSims.size] else singleSim
             val personalizedText = personalizeMessage(messageTemplate, contact)
 
             onProgress(
@@ -254,20 +272,58 @@ class SmsEngine(
                     isSending = true,
                     total = recipients.size,
                     completed = index,
-                    sentCount = index,
+                    sentCount = sentSuccessCount,
                     currentRecipientName = contact.name,
                     activeSimLabel = assignedSim.label(),
-                    isWaitingInterval = false
+                    currentCampaignTitle = effectiveTitle,
+                    isWaitingInterval = false,
+                    statusNote = "Despacho síncrono ${index + 1}/${recipients.size}"
                 )
             )
 
-            dispatchSingleSms(
+            // Envío estrictamente síncrono: espera confirmación BroadcastReceiver (o timeout seguro) antes de pasar al siguiente SMS
+            var outcome = dispatchSingleSmsSynchronous(
                 batchId = batchId,
                 contact = contact,
                 destination = contact.toDialString(phoneFormatMode),
                 message = personalizedText,
                 assignedSim = assignedSim
             )
+
+            // Si está en Rotación Dual SIM y la SIM actual reporta error de límite/sin señal, cambia a la otra SIM y reintenta
+            if (isRotating && outcome.first == DeliveryStatus.ERROR &&
+                (outcome.second.contains("LIMIT_EXCEEDED") || outcome.second.contains("NO_SERVICE") || outcome.second.contains("RADIO_OFF"))
+            ) {
+                simCursor = (simCursor + 1) % usableSims.size
+                assignedSim = usableSims[simCursor]
+                outcome = dispatchSingleSmsSynchronous(
+                    batchId = batchId,
+                    contact = contact,
+                    destination = contact.toDialString(phoneFormatMode),
+                    message = personalizedText,
+                    assignedSim = assignedSim
+                )
+            }
+
+            if (outcome.first == DeliveryStatus.SENT) {
+                sentSuccessCount++
+            }
+
+            if (isRotating) {
+                simCursor = (simCursor + 1) % usableSims.size
+                repository.setSimRotationCursor(simCursor)
+            }
+
+            // Conteo para auto-limpieza cada 200 mensajes (evita colapsos y mantiene sincronía)
+            val (didClean, cleanTuple) = repository.recordSentAndMaybeAutoClean(autoCleanEvery200)
+            val (sentSinceClean, totalAutoCleans) = cleanTuple
+
+            val note = if (didClean) {
+                attemptSystemSentPurge()
+                "Limpieza automática cada 200 SMS ejecutada (#$totalAutoCleans)"
+            } else {
+                ""
+            }
 
             val completedCount = index + 1
             val hasNext = index < recipients.lastIndex && !cancelRequested.get()
@@ -276,12 +332,21 @@ class SmsEngine(
                     isSending = true,
                     total = recipients.size,
                     completed = completedCount,
-                    sentCount = completedCount,
+                    sentCount = sentSuccessCount,
                     currentRecipientName = contact.name,
                     activeSimLabel = assignedSim.label(),
-                    isWaitingInterval = hasNext
+                    currentCampaignTitle = effectiveTitle,
+                    isWaitingInterval = hasNext,
+                    sentSinceLastClean = sentSinceClean,
+                    autoCleanThreshold = BitsajeRepository.AUTO_CLEAN_THRESHOLD,
+                    totalAutoCleans = totalAutoCleans,
+                    statusNote = note
                 )
             )
+
+            if (didClean && hasNext) {
+                delay(650L)
+            }
 
             if (hasNext) {
                 delay(intervalMillis.coerceIn(1_000L, 10_000L))
@@ -291,46 +356,63 @@ class SmsEngine(
         onProgress(CampaignDispatchProgress(isSending = false))
     }
 
+    fun attemptSystemSentPurge(): Boolean {
+        return runCatching {
+            val rowsDeleted = appContext.contentResolver.delete(
+                Telephony.Sms.Sent.CONTENT_URI,
+                null,
+                null
+            )
+            rowsDeleted >= 0
+        }.getOrDefault(false)
+    }
+
     private fun personalizeMessage(template: String, contact: TeamContact): String {
         return template
             .replace("{nombre}", contact.name, ignoreCase = true)
-            .replace("{rol}", contact.role, ignoreCase = true)
             .take(160)
     }
 
-    private suspend fun dispatchSingleSms(
+    private suspend fun dispatchSingleSmsSynchronous(
         batchId: String,
         contact: TeamContact,
         destination: String,
         message: String,
         assignedSim: SimSlotOption
-    ) {
+    ): Pair<DeliveryStatus, String> {
         val smsManager = try {
             resolveSmsManager(assignedSim.subscriptionId)
         } catch (se: SecurityException) {
+            val msg = "SecurityException (${assignedSim.label()}): ${se.localizedMessage ?: "sin detalle"}"
             repository.updateRecipientStatus(
                 batchId = batchId,
                 contactId = contact.id,
                 status = DeliveryStatus.ERROR,
-                detail = "SecurityException (${assignedSim.label()}): ${se.localizedMessage ?: "sin detalle"}",
+                detail = msg,
                 simUsedLabel = assignedSim.label()
             )
-            return
+            return DeliveryStatus.ERROR to msg
         } catch (e: Exception) {
+            val msg = "Error SmsManager (${assignedSim.label()}): ${e.localizedMessage ?: e.javaClass.simpleName}"
             repository.updateRecipientStatus(
                 batchId = batchId,
                 contactId = contact.id,
                 status = DeliveryStatus.ERROR,
-                detail = "Error SmsManager (${assignedSim.label()}): ${e.localizedMessage ?: e.javaClass.simpleName}",
+                detail = msg,
                 simUsedLabel = assignedSim.label()
             )
-            return
+            return DeliveryStatus.ERROR to msg
         }
+
+        val ackKey = "$batchId:${contact.id}:${requestCodeCounter.get()}"
+        val ackDeferred = CompletableDeferred<Pair<DeliveryStatus, String>>()
+        pendingAcks[ackKey] = ackDeferred
 
         val sentPendingIntent = createSentPendingIntent(
             batchId = batchId,
             contactId = contact.id,
-            simLabel = assignedSim.label()
+            simLabel = assignedSim.label(),
+            ackKey = ackKey
         )
 
         try {
@@ -356,28 +438,54 @@ class SmsEngine(
                 )
             }
         } catch (se: SecurityException) {
+            pendingAcks.remove(ackKey)
+            val msg = "SecurityException (${assignedSim.label()}): ${se.localizedMessage ?: "Permiso SEND_SMS rechazado"}"
             repository.updateRecipientStatus(
                 batchId = batchId,
                 contactId = contact.id,
                 status = DeliveryStatus.ERROR,
-                detail = "SecurityException (${assignedSim.label()}): ${se.localizedMessage ?: "Permiso SEND_SMS rechazado"}",
+                detail = msg,
                 simUsedLabel = assignedSim.label()
             )
+            return DeliveryStatus.ERROR to msg
         } catch (e: Exception) {
+            pendingAcks.remove(ackKey)
+            val msg = "Error al enviar (${e.javaClass.simpleName}): ${e.localizedMessage ?: "desconocido"}"
             repository.updateRecipientStatus(
                 batchId = batchId,
                 contactId = contact.id,
                 status = DeliveryStatus.ERROR,
-                detail = "Error al enviar (${e.javaClass.simpleName}): ${e.localizedMessage ?: "desconocido"}",
+                detail = msg,
                 simUsedLabel = assignedSim.label()
             )
+            return DeliveryStatus.ERROR to msg
         }
+
+        val ackOutcome = withTimeoutOrNull(SYNCHRONOUS_ACK_TIMEOUT_MS) {
+            ackDeferred.await()
+        }
+        pendingAcks.remove(ackKey)
+
+        if (ackOutcome != null) {
+            return ackOutcome
+        }
+
+        val timeoutMsg = "Confirmación pendiente de red (enviado síncronamente)"
+        repository.updateRecipientStatus(
+            batchId = batchId,
+            contactId = contact.id,
+            status = DeliveryStatus.SENT,
+            detail = timeoutMsg,
+            simUsedLabel = assignedSim.label()
+        )
+        return DeliveryStatus.SENT to timeoutMsg
     }
 
     private fun createSentPendingIntent(
         batchId: String,
         contactId: String,
-        simLabel: String
+        simLabel: String,
+        ackKey: String
     ): PendingIntent {
         val requestCode = requestCodeCounter.incrementAndGet()
         val sentIntent = Intent(ACTION_SMS_SENT).apply {
@@ -385,9 +493,14 @@ class SmsEngine(
             putExtra(EXTRA_BATCH_ID, batchId)
             putExtra(EXTRA_CONTACT_ID, contactId)
             putExtra(EXTRA_SIM_LABEL, simLabel)
+            putExtra(EXTRA_ACK_KEY, ackKey)
         }
 
-        val flags = PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
         return try {
             PendingIntent.getBroadcast(appContext, requestCode, sentIntent, flags)
         } catch (_: IllegalArgumentException) {
@@ -403,6 +516,7 @@ class SmsEngine(
     private fun resolveSmsManager(subscriptionId: Int): SmsManager {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val baseManager = appContext.getSystemService(SmsManager::class.java)
+                ?: @Suppress("DEPRECATION") SmsManager.getDefault()
             if (subscriptionId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
                 baseManager.createForSubscriptionId(subscriptionId)
             } else {

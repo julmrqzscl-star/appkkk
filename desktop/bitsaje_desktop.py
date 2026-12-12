@@ -1,16 +1,14 @@
 import base64
-import csv
 import io
 import json
-import os
 import re
 import socket
 import sys
 import threading
-import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 DEFAULT_PORT = 8787
+AUTO_CLEAN_THRESHOLD = 200
 
 
 def get_app_dir() -> Path:
@@ -32,6 +31,7 @@ def find_greyhound_png() -> Optional[Path]:
         meipass = Path(getattr(sys, "_MEIPASS"))
         candidates.extend([
             meipass / "assets" / "greyhound_cyborg.png",
+            meipass / "assets" / "image_eedc0d1a.png",
             meipass / "greyhound_cyborg.png",
         ])
 
@@ -63,25 +63,53 @@ DATA_LOCK = threading.Lock()
 GREYHOUND_B64 = load_greyhound_b64()
 
 
+DEFAULT_CAMPAIGNS = [
+    {
+        "id": "camp-vip-01",
+        "title": "Campaña VIP Octubre",
+        "message": "Hola {nombre}, tenemos disponibilidad inmediata. Responde SI para confirmar.",
+        "simStrategy": "ROTATING_DUAL_SIM",
+        "phoneFormatMode": "NATIONAL_10",
+        "intervalMs": 1500,
+        "autoCleanEvery200": True,
+        "status": "LISTA",
+    }
+]
+
+
 def load_state() -> Dict[str, Any]:
     with DATA_LOCK:
         if DATA_FILE.exists():
             try:
                 parsed = json.loads(DATA_FILE.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict):
+                    cleaned = []
+                    for c in parsed.get("contacts", []):
+                        if isinstance(c, dict) and c.get("phone10"):
+                            cleaned.append({
+                                "id": str(c.get("id", f"win-{c['phone10']}")),
+                                "name": str(c.get("name", f"Contacto {str(c['phone10'])[-4:]}")),
+                                "phone10": str(c["phone10"]),
+                            })
                     return {
-                        "contacts": parsed.get("contacts", []),
+                        "contacts": cleaned,
+                        "campaigns": parsed.get("campaigns") or list(DEFAULT_CAMPAIGNS),
                         "history": parsed.get("history", []),
+                        "sentSinceLastClean": int(parsed.get("sentSinceLastClean", 0)),
+                        "totalAutoCleans": int(parsed.get("totalAutoCleans", 0)),
                     }
             except Exception:
                 pass
         return {
             "contacts": [
-                {"id": "c1", "name": "Carlos Méndez", "role": "Cliente VIP", "phone10": "5512345678"},
-                {"id": "c2", "name": "Laura Ramírez", "role": "Sucursal Norte", "phone10": "5613807315"},
-                {"id": "c3", "name": "Jorge Hernández", "role": "Logística", "phone10": "3319283746"},
+                {"id": "c1", "name": "Carlos Méndez", "phone10": "5512345678"},
+                {"id": "c2", "name": "Laura Ramírez", "phone10": "5613807315"},
+                {"id": "c3", "name": "Jorge Hernández", "phone10": "3319283746"},
             ],
+            "campaigns": list(DEFAULT_CAMPAIGNS),
             "history": [],
+            "sentSinceLastClean": 0,
+            "totalAutoCleans": 0,
         }
 
 
@@ -94,6 +122,50 @@ def save_state(state: Dict[str, Any]) -> None:
             )
         except Exception:
             pass
+
+
+def encode_sync_token(
+    contacts: List[Dict[str, str]],
+    campaign: Optional[Dict[str, Any]] = None,
+    auto_start: bool = False,
+    pairing_code: str = "BTSJ-8421",
+) -> str:
+    payload: Dict[str, Any] = {
+        "v": 2,
+        "contacts": [[c.get("name", ""), c.get("phone10", "")] for c in contacts[:100]],
+        "pairingCode": pairing_code,
+    }
+    if campaign:
+        payload["campaign"] = {
+            "id": campaign.get("id", "camp-qr"),
+            "title": campaign.get("title", "Campaña QR"),
+            "message": campaign.get("message", ""),
+            "simStrategy": campaign.get("simStrategy", "ROTATING_DUAL_SIM"),
+            "phoneFormatMode": campaign.get("phoneFormatMode", "NATIONAL_10"),
+            "intervalMs": int(campaign.get("intervalMs", 1500)),
+            "autoCleanEvery200": bool(campaign.get("autoCleanEvery200", True)),
+            "autoStart": bool(auto_start),
+        }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    compressed = zlib.compress(raw, level=9)
+    return base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+
+
+def render_qr_svg(target_url: str) -> str:
+    try:
+        import qrcode
+        import qrcode.image.svg as qsvg
+
+        qr = qrcode.QRCode(border=2, box_size=7)
+        qr.add_data(target_url)
+        qr.make(fit=True)
+        img = qr.make_image(image_factory=qsvg.SvgPathImage)
+        buf = io.BytesIO()
+        img.save(buf)
+        svg = buf.getvalue().decode("utf-8")
+        return svg.replace('fill="#000000"', 'fill="#F5F4F0"').replace("fill:#000000", "fill:#F5F4F0")
+    except Exception:
+        return ""
 
 
 def normalize_mexico_10(raw_phone: str) -> Optional[str]:
@@ -114,7 +186,7 @@ def parse_bulk_contacts(raw_text: str) -> Tuple[List[Dict[str, str]], int, int]:
     if not trimmed:
         return [], 0, 0
 
-    candidates: List[Tuple[str, str, str]] = []
+    candidates: List[Tuple[str, str]] = []
     rejected = 0
 
     if trimmed.startswith("[") or trimmed.startswith("{"):
@@ -128,15 +200,13 @@ def parse_bulk_contacts(raw_text: str) -> Tuple[List[Dict[str, str]], int, int]:
                             item.get("phone10")
                             or item.get("phone")
                             or item.get("telefono")
+                            or item.get("numero")
                             or item.get("celular")
                             or ""
                         )
                         name = str(item.get("name") or item.get("nombre") or "").strip()
-                        role = str(
-                            item.get("role") or item.get("rol") or item.get("segmento") or "Campaña"
-                        ).strip()
                         if phone:
-                            candidates.append((name, role or "Campaña", phone))
+                            candidates.append((name, phone))
                         else:
                             rejected += 1
         except Exception:
@@ -145,26 +215,33 @@ def parse_bulk_contacts(raw_text: str) -> Tuple[List[Dict[str, str]], int, int]:
     if not candidates:
         for idx, raw_line in enumerate(trimmed.splitlines()):
             line = raw_line.strip()
-            if not line:
+            if not line or line.startswith("#"):
                 continue
-            if idx == 0 and re.search(r"(nombre|name)", line, re.I) and re.search(r"(tel|cel|phone)", line, re.I):
+            if idx == 0 and re.search(r"(nombre|name)", line, re.I) and re.search(r"(tel|cel|num|phone)", line, re.I):
                 continue
             delimiter = ";" if ";" in line else ("\t" if "\t" in line else ",")
             cols = [c.strip().strip("\"'") for c in line.split(delimiter) if c.strip()]
-            if len(cols) >= 3:
-                candidates.append((cols[0], cols[1] or "Campaña", cols[2]))
-            elif len(cols) == 2:
-                if normalize_mexico_10(cols[0]):
-                    candidates.append((cols[1] or "Contacto", "Campaña", cols[0]))
-                else:
-                    candidates.append((cols[0] or "Contacto", "Campaña", cols[1]))
-            elif len(cols) == 1:
-                candidates.append(("", "Campaña", cols[0]))
+            phone_col = ""
+            name_col = ""
+            for col in cols:
+                cand = normalize_mexico_10(col)
+                if not phone_col and cand and re.search(r"\d", col):
+                    phone_col = cand
+                elif not name_col and col:
+                    name_col = col
+            if not phone_col:
+                fallback = normalize_mexico_10(line)
+                if fallback:
+                    phone_col = fallback
+            if phone_col:
+                candidates.append((name_col, phone_col))
+            else:
+                rejected += 1
 
     seen = set()
     valid: List[Dict[str, str]] = []
     duplicates = 0
-    for i, (name, role, phone_raw) in enumerate(candidates):
+    for i, (name, phone_raw) in enumerate(candidates):
         phone10 = normalize_mexico_10(phone_raw)
         if not phone10:
             rejected += 1
@@ -176,7 +253,6 @@ def parse_bulk_contacts(raw_text: str) -> Tuple[List[Dict[str, str]], int, int]:
         valid.append({
             "id": f"win-{phone10}-{i}-{int(datetime.now().timestamp())}",
             "name": (name or f"Contacto {phone10[-4:]}")[:80],
-            "role": (role or "Campaña")[:60],
             "phone10": phone10,
         })
     return valid, duplicates, rejected
@@ -211,7 +287,7 @@ def render_desktop_html(port: int) -> str:
     img_html = (
         f'<img class="runner-img" src="data:image/png;base64,{GREYHOUND_B64}" alt="Galgo Cyborg Greyhound Boost" />'
         if GREYHOUND_B64
-        else '<div style="font-weight:800;font-style:italic;font-size:1.5rem;letter-spacing:0.12em;">BITSAJE · GREYHOUND BOOST</div>'
+        else '<div style="font-weight:800;font-style:italic;font-size:1.1rem;">GREYHOUND BOOST</div>'
     )
 
     return f"""<!DOCTYPE html>
@@ -244,15 +320,15 @@ def render_desktop_html(port: int) -> str:
     .shell {{
       max-width: 1180px;
       margin: 0 auto;
-      padding: 20px 24px 42px;
+      padding: 18px 24px 42px;
     }}
     .topbar {{
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 20px;
       border-bottom: 1px solid var(--border);
-      padding-bottom: 16px;
+      padding-bottom: 14px;
     }}
     .brand-italic {{
       font-family: 'Archivo', sans-serif;
@@ -285,32 +361,27 @@ def render_desktop_html(port: int) -> str:
       color: #FFFFFF;
       border-bottom-color: #FFFFFF;
     }}
-    .lan-box {{
-      text-align: right;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 11px;
-      color: var(--muted);
-    }}
-    .lan-box b {{ color: #FFFFFF; display: block; margin-top: 2px; }}
 
-    .stage {{
+    .corner-greyhound {{
       position: relative;
-      height: 150px;
-      margin: 18px 0 8px;
+      width: 240px;
+      height: 68px;
       overflow: hidden;
       display: flex;
       align-items: center;
-      justify-content: center;
+      justify-content: flex-end;
+      cursor: pointer;
+      flex-shrink: 0;
     }}
     .stage-halo {{
       position: absolute;
-      left: 12%;
-      right: 12%;
-      bottom: 10px;
-      height: 52px;
+      right: 8%;
+      left: 16%;
+      bottom: 6px;
+      height: 26px;
       border-radius: 9999px;
-      background: rgba(255, 255, 255, 0.14);
-      filter: blur(26px);
+      background: rgba(255, 255, 255, 0.16);
+      filter: blur(18px);
       pointer-events: none;
     }}
     .runner-sweep {{
@@ -318,42 +389,42 @@ def render_desktop_html(port: int) -> str:
       z-index: 2;
       display: flex;
       align-items: center;
-      justify-content: center;
+      justify-content: flex-end;
     }}
     .runner-img {{
-      height: 122px;
+      height: 54px;
       width: auto;
       object-fit: contain;
-      filter: drop-shadow(0 14px 24px rgba(0, 0, 0, 0.9));
+      filter: drop-shadow(0 10px 18px rgba(0, 0, 0, 0.92));
     }}
-    .stage.running .runner-sweep {{
+    .corner-greyhound.running .runner-sweep {{
       animation: gbSweep 1.65s linear infinite;
     }}
-    .stage.running .runner-img {{
+    .corner-greyhound.running .runner-img {{
       animation: gbGallop 0.38s cubic-bezier(0.38, 0.05, 0.62, 0.95) infinite;
     }}
     .stage-line {{
       position: absolute;
       left: 0;
       right: 0;
-      bottom: 10px;
+      bottom: 6px;
       height: 1px;
-      background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
+      background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), rgba(255,255,255,0.1));
     }}
     @keyframes gbGallop {{
-      0%   {{ transform: translateY(2px) rotate(-1.5deg) scaleX(0.97) scaleY(1.02); }}
-      28%  {{ transform: translateY(-9px) rotate(-3.5deg) scaleX(1.06) scaleY(0.95); }}
-      56%  {{ transform: translateY(1px) rotate(2.4deg) scaleX(0.96) scaleY(1.03); }}
-      100% {{ transform: translateY(2px) rotate(-1.5deg) scaleX(0.97) scaleY(1.02); }}
+      0%   {{ transform: translateY(1.5px) rotate(-1.5deg) scaleX(0.97) scaleY(1.02); }}
+      28%  {{ transform: translateY(-6px) rotate(-3.2deg) scaleX(1.06) scaleY(0.95); }}
+      56%  {{ transform: translateY(1px) rotate(2.2deg) scaleX(0.96) scaleY(1.03); }}
+      100% {{ transform: translateY(1.5px) rotate(-1.5deg) scaleX(0.97) scaleY(1.02); }}
     }}
     @keyframes gbSweep {{
-      0%   {{ transform: translateX(-28%); opacity: 0.25; }}
-      18%  {{ opacity: 1; }}
+      0%   {{ transform: translateX(-24%); opacity: 0.35; }}
+      20%  {{ opacity: 1; }}
       82%  {{ opacity: 1; }}
-      100% {{ transform: translateX(28%); opacity: 0.25; }}
+      100% {{ transform: translateX(10%); opacity: 0.35; }}
     }}
 
-    .tab-panel {{ display: none; padding-top: 14px; }}
+    .tab-panel {{ display: none; padding-top: 20px; }}
     .tab-panel.active {{ display: block; }}
 
     .grid-2 {{
@@ -450,23 +521,15 @@ def render_desktop_html(port: int) -> str:
       <nav class="nav">
         <button type="button" class="active" onclick="switchTab('webpad', this)">Web Pad</button>
         <button type="button" onclick="switchTab('campana', this)">Campaña Dual SIM</button>
-        <button type="button" onclick="switchTab('guia', this)">Guía APK &amp; Wi-Fi</button>
+        <button type="button" onclick="switchTab('guia', this)">Vincular &amp; Wi-Fi</button>
       </nav>
 
-      <div class="lan-box">
-        Host Local Activo
-        <b>{lan_label}</b>
+      <div id="greyhoundStage" class="corner-greyhound running" onclick="toggleRunner()" title="Clic para pausar o correr">
+        <div class="stage-halo"></div>
+        <div class="runner-sweep">{img_html}</div>
+        <div class="stage-line"></div>
       </div>
     </header>
-
-    <div id="greyhoundStage" class="stage running">
-      <div class="stage-halo"></div>
-      <div class="runner-sweep">{img_html}</div>
-      <div class="stage-line"></div>
-    </div>
-    <div class="row" style="justify-content:flex-end; margin-bottom: 8px;">
-      <button type="button" class="btn" id="toggleRunBtn" onclick="toggleRunner()">Pausar galgo</button>
-    </div>
 
     <!-- TAB 1: WEB PAD -->
     <section id="tab-webpad" class="tab-panel active">
@@ -480,10 +543,10 @@ def render_desktop_html(port: int) -> str:
             </div>
           </div>
 
-          <textarea id="rawInput" rows="8" style="margin-top:12px;" placeholder="Nombre, Segmento, 5613807315&#10;O pega números de 10 dígitos uno por línea...">Carlos Méndez, Cliente VIP, 5512345678
-Laura Ramírez, Sucursal Norte, +52 56 1380 7315
-Jorge Hernández, Logística, 3319283746
-Sofía Castro, Ventas, 8114567890</textarea>
+          <textarea id="rawInput" rows="7" style="margin-top:12px;" placeholder="Nombre, 5613807315&#10;O pega números de 10 dígitos uno por línea...">Carlos Méndez, 5512345678
+Laura Ramírez, +52 56 1380 7315
+Jorge Hernández, 3319283746
+Sofía Castro, 8114567890</textarea>
 
           <div class="row" style="margin-top:10px;">
             <span id="previewMeta" class="muted mono">0 válidos</span>
@@ -499,10 +562,13 @@ Sofía Castro, Ventas, 8114567890</textarea>
           </div>
 
           <div class="divider"></div>
-          <div style="font-size:12px; font-weight:700; margin-bottom:8px;">Puente directo al teléfono Android (:8765)</div>
+          <div class="row" style="margin-bottom:8px;">
+            <span style="font-size:12px; font-weight:700;">Vincular teléfono Android (:8765)</span>
+            <span class="muted mono">{lan_label}</span>
+          </div>
           <div class="row">
-            <input type="text" id="phoneUrl" value="http://192.168.1.75:8765" style="flex:1;" placeholder="http://192.168.1.75:8765" />
-            <button type="button" class="btn btn-primary" onclick="pushToPhone()">Enviar por Wi-Fi</button>
+            <input type="text" id="phoneUrl" value="http://192.168.1.75:8765" style="flex:1;" placeholder="192.168.1.75" />
+            <button type="button" class="btn btn-primary" onclick="pushToPhone()">Vincular y enviar</button>
           </div>
           <div id="wpStatus" class="status-line"></div>
         </div>
@@ -512,13 +578,66 @@ Sofía Castro, Ventas, 8114567890</textarea>
             <h2 style="margin:0; font-size:15px;">Lista guardada (<span id="savedCount">0</span>)</h2>
             <button type="button" class="btn btn-danger" onclick="clearContacts()">Vaciar</button>
           </div>
-          <div style="max-height: 410px; overflow-y: auto; margin-top: 8px;">
+          <div style="max-height: 390px; overflow-y: auto; margin-top: 8px;">
             <table>
               <thead>
-                <tr><th>Nombre</th><th>Segmento</th><th>Teléfono</th><th></th></tr>
+                <tr><th>Nombre</th><th>Número</th><th></th></tr>
               </thead>
               <tbody id="contactsBody"></tbody>
             </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2" style="margin-top: 22px;">
+        <div class="card">
+          <div class="row" style="margin-bottom: 10px;">
+            <h2 style="margin:0; font-size:15px;">Subir campaña y activar remoto</h2>
+            <span class="muted mono" id="androidTelemetry">Android: listo</span>
+          </div>
+          <label class="muted">Nombre de campaña</label>
+          <input type="text" id="wpCampTitle" value="Campaña Remota Web Pad" style="margin:4px 0 10px;" />
+          <label class="muted">Mensaje SMS (máx. 160)</label>
+          <textarea id="wpCampMsg" rows="3" maxlength="160" style="margin:4px 0 10px;">Hola {{nombre}}, tenemos disponibilidad inmediata. Responde SI para confirmar.</textarea>
+          <div class="row" style="margin-bottom:10px;">
+            <label style="font-size:12px; display:flex; align-items:center; gap:6px; cursor:pointer;">
+              <input type="checkbox" id="wpCampDual" checked /> Rotación Dual SIM
+            </label>
+            <label style="font-size:12px; display:flex; align-items:center; gap:6px; cursor:pointer;">
+              <input type="checkbox" id="wpCampClean200" checked /> Auto-limpiar c/200 SMS
+            </label>
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn-primary" style="flex:1;" onclick="saveCampaign()">Subir campaña</button>
+            <button type="button" class="btn btn-danger" onclick="stopAndroid()">Detener</button>
+            <button type="button" class="btn" onclick="cleanupAndroid()">Limpiar 200</button>
+          </div>
+          <div id="campUploadStatus" class="status-line"></div>
+          <div class="divider"></div>
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px;">Campañas subidas</div>
+          <div id="campaignsList" class="muted">Sin campañas cargadas.</div>
+        </div>
+
+        <div class="card">
+          <div class="row" style="margin-bottom: 10px;">
+            <h2 style="margin:0; font-size:15px;">Código QR directo al teléfono</h2>
+            <select id="qrMode" style="width:auto;" onchange="refreshQr()">
+              <option value="deep">App APK (bitsaje://sync)</option>
+              <option value="web">Web Streamlit (?sync=)</option>
+            </select>
+          </div>
+          <div class="row" style="margin-bottom:10px;">
+            <select id="qrCampaignSelect" style="flex:1;" onchange="refreshQr()"></select>
+            <label style="font-size:12px; display:flex; align-items:center; gap:6px; cursor:pointer;">
+              <input type="checkbox" id="qrAutoStart" onchange="refreshQr()" /> Auto-activar
+            </label>
+          </div>
+          <div id="qrBox" style="background:#040507;border:1px solid var(--border);border-radius:12px;padding:16px;text-align:center;min-height:220px;display:flex;align-items:center;justify-content:center;">
+            Generando QR...
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <input type="text" id="qrUrlBox" readonly style="flex:1;" />
+            <button type="button" class="btn" onclick="copyQrUrl()">Copiar enlace</button>
           </div>
         </div>
       </div>
@@ -528,9 +647,9 @@ Sofía Castro, Ventas, 8114567890</textarea>
     <section id="tab-campana" class="tab-panel">
       <div class="grid-2">
         <div class="card">
-          <h2 style="margin:0 0 12px; font-size:15px;">Configurar Campaña Dual SIM</h2>
+          <h2 style="margin:0 0 12px; font-size:15px;">Configurar Campaña Dual SIM Sincrónica</h2>
           <label class="muted">Nombre de campaña</label>
-          <input type="text" id="campTitle" value="Campaña VIP" style="margin:4px 0 12px;" />
+          <input type="text" id="campTitle" value="Campaña Masiva" style="margin:4px 0 12px;" />
 
           <label class="muted">Mensaje SMS (<span id="charCount">0</span>/160)</label>
           <textarea id="campMsg" rows="4" maxlength="160" style="margin:4px 0 12px;">Hola {{nombre}}, tenemos disponibilidad inmediata. Responde SI para confirmar.</textarea>
@@ -545,8 +664,18 @@ Sofía Castro, Ventas, 8114567890</textarea>
             </select>
           </div>
 
+          <div class="row" style="margin-bottom:14px;">
+            <label style="font-size:12px; display:flex; align-items:center; gap:6px; cursor:pointer;">
+              <input type="checkbox" id="autoClean200" checked /> Auto-eliminar cada 200 SMS
+            </label>
+            <div class="row" style="gap:8px;">
+              <span id="cleanCycleLabel" class="muted mono">Ciclo 0/200</span>
+              <button type="button" class="btn" style="padding:5px 10px;" onclick="cleanupAndroid()">Limpiar</button>
+            </div>
+          </div>
+
           <button type="button" class="btn btn-primary" style="width:100%;" onclick="runCampaignSim()">
-            INICIAR SIMULACIÓN DE ENVÍO
+            INICIAR ENVÍO SINCRÓNICO
           </button>
           <div id="campProgress" class="status-line"></div>
         </div>
@@ -564,15 +693,15 @@ Sofía Castro, Ventas, 8114567890</textarea>
         <h2 style="margin:0 0 14px; font-size:15px;">Conexión con Bitsaje APK (Android)</h2>
         <div class="grid-2">
           <div>
-            <p><b>01 · Misma red Wi-Fi</b></p>
-            <p class="muted">Conecta tu computadora Windows y tu teléfono Android al mismo Wi-Fi.</p>
+            <p><b>01 · Misma red Wi-Fi o QR directo</b></p>
+            <p class="muted">Conecta tu PC Windows y Android al mismo Wi-Fi, o escanea el QR en Web Pad para abrir bitsaje://sync.</p>
             <div class="divider"></div>
             <p><b>02 · Enciende Web Pad en el APK</b></p>
-            <p class="muted">Abre Bitsaje en tu teléfono, entra a la pestaña Web Pad y copia la IP local que aparece (ej. http://192.168.1.75:8765).</p>
+            <p class="muted">Abre Bitsaje en tu teléfono, entra a Web Pad y pega la IP local (:8765) o código remoto.</p>
           </div>
           <div>
-            <p><b>03 · Envío directo sin cables</b></p>
-            <p class="muted">Pega esa IP en la pestaña Web Pad de este programa (.exe) y pulsa "Enviar por Wi-Fi". La lista llega directo a tu celular al instante.</p>
+            <p><b>03 · Rotación Sincrónica &amp; Auto-purga 200 SMS</b></p>
+            <p class="muted">Cada mensaje espera confirmación SENT antes de girar al otro chip y se limpia cada 200 mensajes.</p>
             <div class="divider"></div>
             <p><b>04 · Ajustes restringidos Android 13–15</b></p>
             <p class="muted">Si instalaste el APK desde GitHub Actions, abre Ajustes de Bitsaje > ⋮ > Permitir ajustes restringidos y activa SMS y Teléfono.</p>
@@ -584,6 +713,10 @@ Sofía Castro, Ventas, 8114567890</textarea>
 
   <script>
     let savedContacts = [];
+    let savedCampaigns = [];
+    let simCursor = 0;
+    let sentSinceLastClean = 0;
+    let totalAutoCleans = 0;
     let isRunning = true;
 
     function switchTab(id, btn) {{
@@ -595,10 +728,7 @@ Sofía Castro, Ventas, 8114567890</textarea>
 
     function toggleRunner() {{
       isRunning = !isRunning;
-      const stage = document.getElementById('greyhoundStage');
-      const btn = document.getElementById('toggleRunBtn');
-      stage.classList.toggle('running', isRunning);
-      btn.textContent = isRunning ? 'Pausar galgo' : 'Correr galgo';
+      document.getElementById('greyhoundStage').classList.toggle('running', isRunning);
     }}
 
     function normalize10(raw) {{
@@ -618,7 +748,7 @@ Sofía Castro, Ventas, 8114567890</textarea>
       const lines = text.split(/\\r?\\n/).filter(Boolean);
       let count = 0;
       lines.forEach((l, idx) => {{
-        if (idx === 0 && /nombre|name/i.test(l) && /tel|cel|phone/i.test(l)) return;
+        if (idx === 0 && /nombre|name/i.test(l) && /tel|cel|num|phone/i.test(l)) return;
         if (normalize10(l)) count++;
       }});
       document.getElementById('previewMeta').textContent = count + ' detectados en borrador';
@@ -630,30 +760,70 @@ Sofía Castro, Ventas, 8114567890</textarea>
       el.textContent = msg;
     }}
 
+    function updateCycleBadge() {{
+      const el = document.getElementById('cleanCycleLabel');
+      if (el) el.textContent = `Ciclo ${{sentSinceLastClean}}/200 · Limpiezas: ${{totalAutoCleans}}`;
+    }}
+
     async function loadContacts() {{
       const res = await fetch('/api/contacts');
       const data = await res.json();
       savedContacts = data.contacts || [];
+      savedCampaigns = data.campaigns || [];
+      sentSinceLastClean = Number(data.sentSinceLastClean || 0);
+      totalAutoCleans = Number(data.totalAutoCleans || 0);
       renderContacts();
+      renderCampaigns();
       renderHistory(data.history || []);
+      updateCycleBadge();
+      refreshQr();
     }}
 
     function renderContacts() {{
       document.getElementById('savedCount').textContent = String(savedContacts.length);
       const tbody = document.getElementById('contactsBody');
       if (!savedContacts.length) {{
-        tbody.innerHTML = '<tr><td colspan="4" class="muted" style="text-align:center;padding:24px;">Sin contactos cargados.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="3" class="muted" style="text-align:center;padding:24px;">Sin contactos cargados.</td></tr>';
         return;
       }}
       tbody.innerHTML = savedContacts.map(c => `
         <tr>
           <td><b>${{escapeHtml(c.name)}}</b></td>
-          <td class="muted">${{escapeHtml(c.role)}}</td>
           <td class="mono">${{escapeHtml(c.phone10)}}</td>
           <td style="text-align:right;">
             <button type="button" class="btn btn-danger" style="padding:4px 8px;" onclick="deleteContact('${{escapeHtml(c.id)}}')">X</button>
           </td>
         </tr>
+      `).join('');
+    }}
+
+    function renderCampaigns() {{
+      const container = document.getElementById('campaignsList');
+      const select = document.getElementById('qrCampaignSelect');
+      const currentVal = select.value;
+      select.innerHTML = '<option value="">Solo contactos</option>' + savedCampaigns.map(c =>
+        `<option value="${{escapeHtml(c.id)}}">${{escapeHtml(c.title)}}</option>`
+      ).join('');
+      if (currentVal) select.value = currentVal;
+
+      if (!savedCampaigns.length) {{
+        container.textContent = 'Sin campañas cargadas.';
+        return;
+      }}
+      container.innerHTML = savedCampaigns.map(c => `
+        <div style="border-bottom:1px solid rgba(255,255,255,0.08);padding:10px 0;">
+          <div class="row">
+            <div>
+              <b>${{escapeHtml(c.title)}}</b> <span class="mono muted">· ${{escapeHtml(c.status || 'LISTA')}}</span>
+              <div class="muted">${{escapeHtml(c.message)}}</div>
+            </div>
+            <div class="row" style="gap:6px;">
+              <button type="button" class="btn" style="padding:6px 10px;" onclick="loadCampaignIntoForm('${{escapeHtml(c.id)}}')">Cargar</button>
+              <button type="button" class="btn btn-primary" style="padding:6px 10px;" onclick="activateOnAndroid('${{escapeHtml(c.id)}}')">Activar</button>
+              <button type="button" class="btn btn-danger" style="padding:6px 10px;" onclick="deleteCampaign('${{escapeHtml(c.id)}}')">X</button>
+            </div>
+          </div>
+        </div>
       `).join('');
     }}
 
@@ -699,6 +869,7 @@ Sofía Castro, Ventas, 8114567890</textarea>
       const data = await res.json();
       savedContacts = data.contacts || [];
       renderContacts();
+      refreshQr();
       showStatus('wpStatus', 'Guardados ' + (data.added || 0) + ' nuevo(s). Total en Host Local: ' + savedContacts.length + '.');
     }}
 
@@ -707,6 +878,7 @@ Sofía Castro, Ventas, 8114567890</textarea>
       const data = await res.json();
       savedContacts = data.contacts || [];
       renderContacts();
+      refreshQr();
     }}
 
     async function clearContacts() {{
@@ -714,11 +886,130 @@ Sofía Castro, Ventas, 8114567890</textarea>
       const data = await res.json();
       savedContacts = data.contacts || [];
       renderContacts();
+      refreshQr();
       showStatus('wpStatus', 'Lista vaciada.');
     }}
 
+    async function saveCampaign() {{
+      const res = await fetch('/api/campaigns', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{
+          title: document.getElementById('wpCampTitle').value,
+          message: document.getElementById('wpCampMsg').value,
+          simStrategy: document.getElementById('wpCampDual').checked ? 'ROTATING_DUAL_SIM' : 'SINGLE_SIM',
+          autoCleanEvery200: document.getElementById('wpCampClean200').checked,
+        }}),
+      }});
+      const data = await res.json();
+      savedCampaigns = data.campaigns || [];
+      renderCampaigns();
+      refreshQr();
+      showStatus('campUploadStatus', 'Campaña guardada. Puedes activarla en Android o incluirla en el QR.');
+    }}
+
+    async function deleteCampaign(id) {{
+      const res = await fetch('/api/campaigns?id=' + encodeURIComponent(id), {{ method: 'DELETE' }});
+      const data = await res.json();
+      savedCampaigns = data.campaigns || [];
+      renderCampaigns();
+      refreshQr();
+    }}
+
+    function loadCampaignIntoForm(id) {{
+      const c = savedCampaigns.find(x => x.id === id);
+      if (!c) return;
+      document.getElementById('campTitle').value = c.title;
+      document.getElementById('campMsg').value = c.message;
+      document.getElementById('dualSim').checked = c.simStrategy !== 'SINGLE_SIM';
+      document.getElementById('autoClean200').checked = c.autoCleanEvery200 !== false;
+      updateChars();
+      showStatus('campUploadStatus', 'Campaña "' + c.title + '" cargada en la pestaña Campaña Dual SIM.');
+    }}
+
+    function normalizedPhoneBase() {{
+      let targetUrl = document.getElementById('phoneUrl').value.trim();
+      if (targetUrl && !/^https?:\\/\\//i.test(targetUrl)) {{
+        targetUrl = 'http://' + targetUrl;
+      }}
+      if (targetUrl && !/:\\d+/.test(targetUrl.replace(/^https?:\\/\\//i, ''))) {{
+        targetUrl = targetUrl.replace(/\\/+$/, '') + ':8765';
+      }}
+      return targetUrl;
+    }}
+
+    async function activateOnAndroid(id) {{
+      const c = savedCampaigns.find(x => x.id === id);
+      if (!c) return;
+      const targetUrl = normalizedPhoneBase();
+      showStatus('campUploadStatus', 'Activando "' + c.title + '" en ' + targetUrl + '...');
+      const res = await fetch('/api/campaigns/activate', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ targetUrl, campaign: c, contacts: savedContacts }}),
+      }});
+      const data = await res.json();
+      if (data.ok) {{
+        showStatus('campUploadStatus', 'Campaña activada remotamente en Android: ' + (data.response || 'OK'));
+      }} else {{
+        showStatus('campUploadStatus', 'No alcanzable por Wi-Fi (' + (data.error || '') + '). Escanea el Código QR con Auto-activar.');
+      }}
+    }}
+
+    async function stopAndroid() {{
+      const targetUrl = normalizedPhoneBase();
+      const res = await fetch('/api/campaigns/stop', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ targetUrl }}),
+      }});
+      const data = await res.json();
+      showStatus('campUploadStatus', data.ok ? 'Envío detenido en Android.' : 'Sin respuesta en ' + targetUrl);
+    }}
+
+    async function cleanupAndroid() {{
+      const targetUrl = normalizedPhoneBase();
+      const res = await fetch('/api/cleanup', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ targetUrl }}),
+      }});
+      const data = await res.json();
+      sentSinceLastClean = Number(data.sentSinceLastClean || 0);
+      totalAutoCleans = Number(data.totalAutoCleans || totalAutoCleans + 1);
+      updateCycleBadge();
+      renderHistory(data.history || []);
+      showStatus('campUploadStatus', 'Limpieza de registros ejecutada (ciclo reiniciado a 0/200).');
+    }}
+
+    async function refreshQr() {{
+      const mode = document.getElementById('qrMode').value;
+      const campId = document.getElementById('qrCampaignSelect').value;
+      const autoStart = document.getElementById('qrAutoStart').checked;
+      const res = await fetch('/api/qr', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ mode, campaignId: campId, autoStart }}),
+      }});
+      const data = await res.json();
+      document.getElementById('qrUrlBox').value = data.syncUrl || '';
+      const box = document.getElementById('qrBox');
+      if (data.svg) {{
+        box.innerHTML = data.svg;
+      }} else {{
+        box.textContent = 'QR listo como enlace abajo (instala qrcode para vista SVG).';
+      }}
+    }}
+
+    async function copyQrUrl() {{
+      const val = document.getElementById('qrUrlBox').value;
+      if (!val) return;
+      await navigator.clipboard.writeText(val);
+      showStatus('campUploadStatus', 'Enlace QR copiado al portapapeles.');
+    }}
+
     async function pushToPhone() {{
-      const targetUrl = document.getElementById('phoneUrl').value.trim();
+      const targetUrl = normalizedPhoneBase();
       if (!savedContacts.length) {{
         await applyContacts();
       }}
@@ -730,15 +1021,15 @@ Sofía Castro, Ventas, 8114567890</textarea>
       }});
       const data = await res.json();
       if (data.ok) {{
-        showStatus('wpStatus', 'Sincronizado por Wi-Fi con Android: ' + (data.response || 'OK'));
+        showStatus('wpStatus', 'Vinculado y sincronizado con Android: ' + (data.response || 'OK'));
       }} else {{
-        showStatus('wpStatus', 'No se pudo conectar: ' + (data.error || 'Verifica la IP del teléfono y Wi-Fi'));
+        showStatus('wpStatus', 'No se pudo conectar: ' + (data.error || 'Verifica la IP del teléfono o usa el QR'));
       }}
     }}
 
     function exportCsv() {{
       if (!savedContacts.length) return;
-      const lines = ['Nombre,Segmento,Telefono', ...savedContacts.map(c => `"${{c.name}}","${{c.role}}",${{c.phone10}}`)];
+      const lines = ['Nombre,Numero', ...savedContacts.map(c => `"${{c.name}}",${{c.phone10}}`)];
       const blob = new Blob([lines.join('\\n')], {{ type: 'text/csv;charset=utf-8;' }});
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -758,14 +1049,26 @@ Sofía Castro, Ventas, 8114567890</textarea>
       }}
       const title = document.getElementById('campTitle').value || 'Campaña Masiva';
       const dual = document.getElementById('dualSim').checked;
+      const autoClean = document.getElementById('autoClean200').checked;
       const fmt = document.getElementById('dialFormat').value;
       if (!isRunning) toggleRunner();
 
       for (let i = 0; i < savedContacts.length; i++) {{
         const c = savedContacts[i];
-        const sim = dual ? (i % 2 === 0 ? 'SIM 1 · Telcel' : 'SIM 2 · UNEFON') : 'SIM 1 · Telcel';
+        const slot = dual ? (simCursor % 2) : 0;
+        if (dual) simCursor = (simCursor + 1) % 2;
+        const sim = slot === 0 ? 'SIM 1 · Telcel' : 'SIM 2 · UNEFON';
         const num = fmt === '10' ? c.phone10 : '+52' + c.phone10;
-        showStatus('campProgress', `[${{i + 1}}/${{savedContacts.length}}] ${{sim}} → ${{c.name}} (${{num}})`);
+        sentSinceLastClean += 1;
+        let cleanNote = '';
+        if (autoClean && sentSinceLastClean >= 200) {{
+          sentSinceLastClean = 0;
+          totalAutoCleans += 1;
+          await cleanupAndroid();
+          cleanNote = ' · Auto-limpieza c/200 ejecutada';
+        }}
+        updateCycleBadge();
+        showStatus('campProgress', `[${{i + 1}}/${{savedContacts.length}}] ${{sim}} → ${{c.name}} (${{num}}) · Ciclo ${{sentSinceLastClean}}/200${{cleanNote}}`);
         await new Promise(r => setTimeout(r, 260));
       }}
 
@@ -774,13 +1077,15 @@ Sofía Castro, Ventas, 8114567890</textarea>
         headers: {{ 'Content-Type': 'application/json' }},
         body: JSON.stringify({{
           title,
-          strategy: dual ? 'Rotación Dual SIM (SIM 1 ↔ SIM 2)' : 'SIM 1 Única',
+          strategy: dual ? 'Rotación Dual SIM Sincrónica (SIM 1 ↔ SIM 2)' : 'SIM 1 Única',
           count: savedContacts.length,
+          sentSinceLastClean,
+          totalAutoCleans,
         }}),
       }});
       const data = await res.json();
       renderHistory(data.history || []);
-      showStatus('campProgress', 'Simulación completada para ' + savedContacts.length + ' destinatario(s).');
+      showStatus('campProgress', 'Envío sincrónico completado para ' + savedContacts.length + ' destinatario(s).');
     }}
 
     document.getElementById('rawInput').addEventListener('input', previewParse);
@@ -819,6 +1124,19 @@ class BitsajeRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _proxy_post(self, endpoint: str, body_obj: Any) -> Tuple[bool, str]:
+        try:
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(body_obj, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return True, resp.read().decode("utf-8", errors="ignore")
+        except Exception as exc:
+            return False, str(exc)
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/", "/webpad"):
@@ -834,7 +1152,10 @@ class BitsajeRequestHandler(BaseHTTPRequestHandler):
             state = load_state()
             self._send_json(200, {
                 "contacts": state["contacts"],
+                "campaigns": state.get("campaigns", []),
                 "history": state["history"],
+                "sentSinceLastClean": state.get("sentSinceLastClean", 0),
+                "totalAutoCleans": state.get("totalAutoCleans", 0),
                 "lanUrls": get_lan_urls(self.server_port),
             })
             return
@@ -874,6 +1195,84 @@ class BitsajeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"contacts": []})
             return
 
+        if parsed.path == "/api/campaigns":
+            payload = self._read_json()
+            msg = str(payload.get("message", "")).strip()[:160]
+            if not msg:
+                self._send_json(400, {"error": "Mensaje requerido"})
+                return
+            state = load_state()
+            camp = {
+                "id": str(payload.get("id") or f"camp-{int(datetime.now().timestamp())}"),
+                "title": (str(payload.get("title", "")).strip() or "Campaña Web Pad")[:60],
+                "message": msg,
+                "simStrategy": "SINGLE_SIM" if payload.get("simStrategy") == "SINGLE_SIM" else "ROTATING_DUAL_SIM",
+                "phoneFormatMode": "NATIONAL_10",
+                "intervalMs": int(payload.get("intervalMs", 1500)),
+                "autoCleanEvery200": bool(payload.get("autoCleanEvery200", True)),
+                "status": "LISTA",
+            }
+            state.setdefault("campaigns", []).insert(0, camp)
+            state["campaigns"] = state["campaigns"][:25]
+            save_state(state)
+            self._send_json(200, {"campaign": camp, "campaigns": state["campaigns"]})
+            return
+
+        if parsed.path == "/api/campaigns/activate":
+            payload = self._read_json()
+            target_url = str(payload.get("targetUrl", "")).strip().rstrip("/")
+            if not target_url:
+                self._send_json(400, {"ok": False, "error": "URL vacía"})
+                return
+            ok, resp = self._proxy_post(
+                f"{target_url}/api/campaigns/activate",
+                {"campaign": payload.get("campaign"), "contacts": payload.get("contacts", []), "autoStart": True},
+            )
+            self._send_json(200, {"ok": ok, "response": resp if ok else "", "error": "" if ok else resp})
+            return
+
+        if parsed.path == "/api/campaigns/stop":
+            payload = self._read_json()
+            target_url = str(payload.get("targetUrl", "")).strip().rstrip("/")
+            ok, resp = self._proxy_post(f"{target_url}/api/campaigns/stop", {}) if target_url else (False, "URL vacía")
+            self._send_json(200, {"ok": ok, "response": resp})
+            return
+
+        if parsed.path == "/api/cleanup":
+            payload = self._read_json()
+            target_url = str(payload.get("targetUrl", "")).strip().rstrip("/")
+            state = load_state()
+            state["history"] = []
+            state["sentSinceLastClean"] = 0
+            state["totalAutoCleans"] = int(state.get("totalAutoCleans", 0)) + 1
+            save_state(state)
+            if target_url:
+                self._proxy_post(f"{target_url}/api/cleanup", {})
+            self._send_json(200, {
+                "ok": True,
+                "history": [],
+                "sentSinceLastClean": 0,
+                "totalAutoCleans": state["totalAutoCleans"],
+            })
+            return
+
+        if parsed.path == "/api/qr":
+            payload = self._read_json()
+            state = load_state()
+            mode = str(payload.get("mode", "deep"))
+            camp_id = str(payload.get("campaignId", ""))
+            auto_start = bool(payload.get("autoStart", False))
+            chosen = next((c for c in state.get("campaigns", []) if c.get("id") == camp_id), None)
+            token = encode_sync_token(state["contacts"], campaign=chosen, auto_start=auto_start)
+            sync_url = (
+                f"bitsaje://sync?sync={token}"
+                if mode == "deep"
+                else f"https://gryhndsms.streamlit.app/?sync={token}"
+            )
+            svg = render_qr_svg(sync_url)
+            self._send_json(200, {"syncUrl": sync_url, "svg": svg})
+            return
+
         if parsed.path == "/api/push-phone":
             payload = self._read_json()
             target_url = str(payload.get("targetUrl", "")).strip().rstrip("/")
@@ -882,18 +1281,8 @@ class BitsajeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "URL del teléfono vacía"})
                 return
             endpoint = target_url if target_url.endswith("/api/contacts") else f"{target_url}/api/contacts"
-            try:
-                req = urllib.request.Request(
-                    endpoint,
-                    data=json.dumps(contacts, ensure_ascii=False).encode("utf-8"),
-                    headers={"Content-Type": "text/plain"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    text = resp.read().decode("utf-8", errors="ignore")
-                self._send_json(200, {"ok": True, "response": text})
-            except Exception as exc:
-                self._send_json(200, {"ok": False, "error": str(exc)})
+            ok, text = self._proxy_post(endpoint, contacts)
+            self._send_json(200, {"ok": ok, "response": text if ok else "", "error": "" if ok else text})
             return
 
         if parsed.path == "/api/history":
@@ -906,6 +1295,10 @@ class BitsajeRequestHandler(BaseHTTPRequestHandler):
                 "at": datetime.now().strftime("%d/%m/%Y · %H:%M:%S"),
             })
             state["history"] = state["history"][:25]
+            if "sentSinceLastClean" in payload:
+                state["sentSinceLastClean"] = int(payload["sentSinceLastClean"])
+            if "totalAutoCleans" in payload:
+                state["totalAutoCleans"] = int(payload["totalAutoCleans"])
             save_state(state)
             self._send_json(200, {"history": state["history"]})
             return
@@ -914,13 +1307,19 @@ class BitsajeRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        item_id = (qs.get("id") or [""])[0]
         if parsed.path == "/api/contacts":
-            qs = urllib.parse.parse_qs(parsed.query)
-            contact_id = (qs.get("id") or [""])[0]
             state = load_state()
-            state["contacts"] = [c for c in state["contacts"] if c.get("id") != contact_id]
+            state["contacts"] = [c for c in state["contacts"] if c.get("id") != item_id]
             save_state(state)
             self._send_json(200, {"contacts": state["contacts"]})
+            return
+        if parsed.path == "/api/campaigns":
+            state = load_state()
+            state["campaigns"] = [c for c in state.get("campaigns", []) if c.get("id") != item_id]
+            save_state(state)
+            self._send_json(200, {"campaigns": state["campaigns"]})
             return
         self._send_json(404, {"error": "Not found"})
 

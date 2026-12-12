@@ -12,10 +12,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -236,6 +238,85 @@ fun GreyhoundRunnerAnimation(
                 .height(82.dp)
                 .graphicsLayer {
                     translationX = if (isRunning) (-0.26f + sweepProgress * 0.52f) * size.width else 0f
+                    translationY = leapY
+                    rotationZ = pitchDeg
+                    scaleX = stretchX
+                    scaleY = stretchY
+                    alpha = sweepAlpha
+                }
+        )
+    }
+}
+
+@Composable
+fun GreyhoundCornerBadge(
+    isRunning: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "greyhound_corner")
+
+    val gallopPhase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (isRunning) 410 else 2800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "corner_gallop_phase"
+    )
+
+    val sweepProgress by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (isRunning) 1550 else 3600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "corner_sweep_progress"
+    )
+
+    val leapY = if (isRunning) (-2f - sin(gallopPhase) * 4.5f) else sin(gallopPhase) * 0.8f
+    val pitchDeg = if (isRunning) (-cos(gallopPhase) * 2.8f) else 0f
+    val stretchX = if (isRunning) (1f + sin(gallopPhase) * 0.05f) else 1f
+    val stretchY = if (isRunning) (1f - sin(gallopPhase) * 0.04f) else 1f
+
+    val sweepAlpha = if (!isRunning) {
+        0.95f
+    } else when {
+        sweepProgress < 0.14f -> sweepProgress / 0.14f
+        sweepProgress > 0.84f -> ((1f - sweepProgress) / 0.16f).coerceIn(0f, 1f)
+        else -> 1f
+    }
+
+    Box(
+        modifier = modifier
+            .width(120.dp)
+            .height(42.dp)
+            .clipToBounds(),
+        contentAlignment = Alignment.CenterEnd
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            drawLine(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.28f), Color.Transparent)
+                ),
+                start = Offset(0f, h * 0.88f),
+                end = Offset(w, h * 0.88f),
+                strokeWidth = 1.2f
+            )
+        }
+
+        Image(
+            painter = painterResource(id = R.drawable.greyhound_cyborg),
+            contentDescription = "Greyhound Boost",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .width(92.dp)
+                .height(36.dp)
+                .graphicsLayer {
+                    translationX = if (isRunning) (-0.28f + sweepProgress * 0.44f) * size.width else 0f
                     translationY = leapY
                     rotationZ = pitchDeg
                     scaleX = stretchX

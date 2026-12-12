@@ -1,3 +1,4 @@
 pywebview>=5.1
 pillow>=10.4.0
 pyinstaller>=6.10.0
+qrcode>=8.0
