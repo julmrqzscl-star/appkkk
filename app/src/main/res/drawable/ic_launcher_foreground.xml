@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized Chiaroscuro Alabaster & Silver Cyborg Greyhound Crest -->
+    <path
+        android:fillColor="#F5F4F0"
+        android:pathData="M24,62 L36,48 L52,44 L66,34 L76,30 L84,36 L74,42 L68,50 L74,66 L68,66 L61,54 L47,56 L38,70 L32,70 L38,57 L26,66 Z" />
+    <path
+        android:fillColor="#9CA3AF"
+        android:pathData="M42,49 L62,43 L68,37 L65,45 L44,52 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M71,34 L76,33 L74,36 Z" />
+</vector>
